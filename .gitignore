@@ -35,6 +35,8 @@ Thumbs.db
 # so the pipeline tooling survives a fresh clone / reaches other machines):
 !.claude/skills/
 !.claude/workflows/
+# Shared Claude Code hooks (current-state report and gate) must reach every clone:
+!.claude/settings.json
 .playwright-mcp/
 .env*.local
 .tmp-screenshots/
@@ -61,3 +63,8 @@ Thumbs.db
 # Session working files (never committed)
 /_relay-state.json
 /GOAL.md
+
+# Current-state generator and gate: local, per-session files
+.claude/current-state.local.md
+.claude/current-state.stamp
+.claude/guardrail-log.local.md
