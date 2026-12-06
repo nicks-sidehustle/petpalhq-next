@@ -18,7 +18,10 @@
 //
 // No dependencies: plain Node (18+), fs, git and (if installed and signed in) the
 // gh CLI, which supplies "What actually ran": recent merged PRs, the latest run of
-// each workflow and whether GitHub has a workflow disabled. Each gh call gives up
+// each workflow, whether GitHub has a workflow disabled, and open PRs for the
+// "In progress" list. With live data on, it first runs a quick `git fetch --prune`
+// so the list of branches with unmerged commits is current (all of GitHub's branches,
+// even in a single-branch clone). Each gh call gives up
 // after a few seconds; without gh the report says that part is unavailable. It
 // cannot see GitHub repo settings or the Vercel dashboard; the report lists those
 // under "Outside this repo, unverified".
@@ -292,7 +295,14 @@ function docFiles() {
     }
   };
   for (const d of [".claude", "docs"]) if (exists(d)) walk(d, 0);
-  return out.filter((f) => !/^(CURRENT-STATE|DECISIONS)\.md$/.test(f));
+  // Plus every tracked note elsewhere: root-level markdown, and any CLAUDE.md, AGENTS.md or
+  // README in a subfolder. Content folders (guides, posts) and vendored code are skipped.
+  for (const f of git("ls-files", "-z", "--", "*.md", "*.MD").split("\0")) {
+    if (!f || out.includes(f)) continue;
+    if (/(^|\/)(node_modules|vendor|dist|build|\.next|out|public)\//.test(f) || /(^|\/)content\//.test(f)) continue;
+    if (!f.includes("/") || /(^|\/)(CLAUDE|AGENTS|README)\.md$/i.test(f)) out.push(f);
+  }
+  return [...new Set(out)].filter((f) => !/^(CURRENT-STATE|DECISIONS)\.md$/.test(f));
 }
 
 // A line that says something was removed, is not done, or used to be true is not a claim
@@ -354,7 +364,7 @@ function docClaims(wfs, vCrons, wfMerge) {
   const histByFile = new Map();
   for (const c of all.filter(isHist)) { const f = c.at.replace(/:\d+$/, ""); histByFile.set(f, (histByFile.get(f) || 0) + 1); }
   const out = dedupe(outside);
-  return { conflicts: all.filter((c) => !isHist(c)), historical: [...histByFile], conflictCount: all.length, outside: out.filter((o) => !isHist(o)), outsideHist: out.filter(isHist).length };
+  return { conflicts: all.filter((c) => !isHist(c)), histConflicts: all.filter(isHist), historical: [...histByFile], conflictCount: all.length, outside: out.filter((o) => !isHist(o)), outsideHist: out.filter(isHist).length };
 }
 
 // ---------- scripts nothing runs ----------
@@ -437,14 +447,19 @@ async function live() {
   const slug = repoSlug();
   if (!slug) return { error: "no GitHub remote" };
   const r = `repos/${slug}`;
-  const [pulls, runs, wfState, deps] = await Promise.all([
-    ghJson(`${r}/pulls?state=closed&sort=updated&direction=desc&per_page=40`),
+  await new Promise((resolve) => execFile("git", ["fetch", "-q", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"], { cwd: ROOT, timeout: 10000 }, () => resolve()));
+  const [pulls, runs, wfState, deps, open] = await Promise.all([
+    ghJson(`${r}/pulls?state=closed&sort=updated&direction=desc&per_page=100`),
     ghJson(`${r}/actions/runs?per_page=100&exclude_pull_requests=true`),
     ghJson(`${r}/actions/workflows?per_page=100`),
     ghJson(`${r}/deployments?per_page=1`),
+    ghJson(`${r}/pulls?state=open&sort=updated&direction=desc&per_page=100`),
   ]);
   if (pulls.error && runs.error && wfState.error) return { error: pulls.error };
   const out = { slug, at: new Date().toISOString().slice(0, 16).replace("T", " ") + " UTC" };
+  if (open.data) out.open = open.data.map((p) => ({ n: p.number, title: p.title, draft: !!p.draft, branch: p.head && p.head.ref, fork: !!(p.head && p.head.repo && p.base && p.base.repo && p.head.repo.full_name !== p.base.repo.full_name), date: (p.updated_at || "").slice(0, 10) }));
+  else out.openError = open.error;
+  if (pulls.data) out.closedByBranch = new Map(pulls.data.filter((p) => p.head && p.head.ref).map((p) => [p.head.ref, { n: p.number, merged: !!p.merged_at }]).reverse());
   if (pulls.data) out.merged = pulls.data.filter((p) => p.merged_at).sort((a, b) => b.merged_at.localeCompare(a.merged_at)).slice(0, 5)
     .map((p) => ({ n: p.number, title: p.title.length > 90 ? p.title.slice(0, 87) + "..." : p.title, date: p.merged_at.slice(0, 10), branch: p.head && p.head.ref }));
   else out.mergedError = pulls.error;
@@ -471,8 +486,172 @@ async function live() {
   return out;
 }
 
+// ---------- notes that make claims about how the repo runs ----------
+const RUN_TOPIC = /\b(cron|schedul\w*|daily|weekly|hourly|nightly|auto-?merg\w*|merg(e|es|ed|ing)\b|deploy\w*|price[- ]?sync|sync:prices|pipeline|workflow|github action)/i;
+function lastChanged() {
+  const map = new Map();
+  try {
+    const log = execFileSync("git", ["log", "-n", "3000", "--format=@%cs", "--name-only", "--", "*.md"], { cwd: ROOT, encoding: "utf8", timeout: 8000, maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] });
+    let date = "";
+    for (const line of log.split("\n")) {
+      if (line.startsWith("@")) date = line.slice(1);
+      else if (line && !map.has(line)) map.set(line, date);
+    }
+  } catch { /* dates shown as unknown */ }
+  return map;
+}
+function notesIndex(dc) {
+  const flagged = new Map();
+  for (const c of [...dc.conflicts, ...(dc.histConflicts || [])]) { const f = c.at.replace(/:\d+$/, ""); flagged.set(f, (flagged.get(f) || 0) + 1); }
+  const dates = lastChanged();
+  const rows = [];
+  for (const f of docFiles()) {
+    const t = read(f);
+    if (!t || t.length > 300_000) continue;
+    const n = t.split(/\r?\n/).filter((l) => RUN_TOPIC.test(l)).length;
+    if (!n) continue;
+    rows.push({ f, n, flagged: flagged.get(f) || 0, date: dates.get(f) || "uncommitted or unknown", hist: HISTORICAL.test(f) });
+  }
+  rows.sort((a, b) => (b.flagged > 0) - (a.flagged > 0) || String(b.date).localeCompare(String(a.date)));
+  return rows;
+}
+
+// ---------- instruction files ----------
+// CLAUDE.md, AGENTS.md and Claude settings in the repo (and, on Nick's own machine, the
+// global ~/.claude ones). Lines about pushing to main, auto-merge, merging PRs and
+// deploying to production are sorted into "allows" and "forbids"; a topic with both is a
+// possible clash worth one look.
+const RULE_TOPICS = [
+  ["pushing to main", /\bpush\w*\b[^.]{0,40}\b(main|master)\b|\b(commit|push)\w* directly to (main|master)\b|Bash\(git push/i],
+  ["auto-merge", /\bauto-?merg\w*|--auto\b/i],
+  ["merging PRs", /\bgh pr merge\b|\bmerg(e|es|ing) (the |a |your |this |its |their )?(pr|prs|pull requests?)\b|Bash\(gh pr merge/i],
+  ["deploying to production", /\bdeploy\w* to (prod|production)\b|vercel (--prod|deploy)|Bash\(vercel/i],
+];
+// A line "allows" only when it reads as permission or an instruction to do it; plain
+// descriptions ("CI runs on push to main") are neither.
+const ALLOWS = /^\s*(?:[-*]|\d+[.)])?\s*(?:\*\*)?(?:run|push|merge|deploy|use|commit|enable|turn on)\b|\b(you may|you can|is allowed|are allowed|ok to|okay to|feel free|go ahead and)\b|auto-?merge (is |stays )?(on|enabled|allowed)/i;
+const FORBIDS = /\b(never|don'?t|do not|must not|mustn'?t|no|not|forbidden|prohibited|blocked|rejected|deny|requires? (explicit |the owner'?s? |nick'?s? )?(approval|yes)|only (the )?(owner|nick|a human|human))\b|\b(owner|nick|human|a human) (merges|deploys|pushes)\b/i;
+function instructionFiles() {
+  const files = [];
+  for (const f of git("ls-files", "-z", "--", "*CLAUDE.md", "*AGENTS.md").split("\0")) if (f && !/node_modules\//.test(f)) files.push({ label: f, text: read(f), archived: /(^|\/)\.?(archive|archived|deprecated|old)[^/]*\//i.test(f) });
+  for (const f of [".claude/settings.json", ".claude/settings.local.json"]) if (exists(f)) files.push({ label: f, text: read(f), json: true });
+  if (!files.some((x) => x.label === "CLAUDE.md") && exists("CLAUDE.md")) files.push({ label: "CLAUDE.md", text: read("CLAUDE.md") });
+  const home = process.env.HOME || "";
+  const cloud = process.env.CLAUDE_CODE_REMOTE === "true";
+  const global = [];
+  for (const g of ["CLAUDE.md", "settings.json"]) {
+    const p = path.join(home, ".claude", g);
+    if (cloud) { global.push({ label: `~/.claude/${g}`, status: "not visible here (cloud session); check it on the Mac" }); continue; }
+    let text = null;
+    try { text = fs.readFileSync(p, "utf8"); } catch { /* absent */ }
+    global.push({ label: `~/.claude/${g}`, status: text == null ? "not present on this machine" : "read" });
+    if (text != null) files.push({ label: `~/.claude/${g}`, text, json: g.endsWith(".json") });
+  }
+  const rules = [];
+  for (const f of files) {
+    if (!f.text || f.archived) continue;
+    let lines = f.text.split(/\r?\n/).map((l, i) => ({ l, i }));
+    if (f.json) {
+      // Only permission rules and hook commands carry rules in a settings file.
+      let s = null; try { s = JSON.parse(f.text); } catch { /* unreadable */ }
+      const perm = (s && s.permissions) || {};
+      lines = [...(perm.allow || []).map((l) => ({ l, kind: "allow" })), ...(perm.deny || []).map((l) => ({ l, kind: "deny" })), ...(perm.ask || []).map((l) => ({ l, kind: "ask" }))];
+    }
+    let fence = false;
+    for (const { l, i, kind } of lines) {
+      if (!f.json && /^\s*```/.test(l)) { fence = !fence; continue; }
+      if (fence || /scripts\/current-state\//.test(l)) continue;
+      for (const [topic, re] of RULE_TOPICS) {
+        if (!re.test(l)) continue;
+        const forbids = kind ? kind !== "allow" : FORBIDS.test(l);
+        if (!kind && !forbids && !ALLOWS.test(l)) continue;
+        const snip = l.replace(/\s+/g, " ").replace(/`/g, "'").trim();
+        rules.push({ topic, forbids, at: i == null ? `${f.label} (permissions.${kind})` : `${f.label}:${i + 1}`, text: snip.length > 140 ? snip.slice(0, 137) + "..." : snip });
+      }
+    }
+  }
+  const clashes = [];
+  for (const [topic] of RULE_TOPICS) {
+    const on = rules.filter((r) => r.topic === topic);
+    const allow = on.filter((r) => !r.forbids), deny = on.filter((r) => r.forbids);
+    if (allow.length && deny.length) clashes.push({ topic, allow: allow.slice(0, 3), deny: deny.slice(0, 3), more: allow.length + deny.length - Math.min(3, allow.length) - Math.min(3, deny.length) });
+  }
+  return { files: files.map((f) => f.label + (f.archived ? " (archived, not checked)" : "")), global, clashes, ruleCount: rules.length };
+}
+
+// ---------- Vercel, read from Vercel itself ----------
+// Uses the Vercel CLI when it is installed, signed in and the checkout is linked
+// (.vercel/project.json). Reads names only: never environment variable values.
+function vercelCli(apiPath) {
+  return new Promise((resolve) => {
+    execFile("vercel", ["api", apiPath], { cwd: ROOT, timeout: 8000, maxBuffer: 20 * 1024 * 1024, env: { ...process.env, CI: "1", NO_COLOR: "1" } }, (err, out) => {
+      if (err) return resolve({ error: err.code === "ENOENT" ? "the Vercel CLI is not installed" : err.killed ? "Vercel did not answer in time" : "the Vercel CLI call failed (not signed in, or no access)" });
+      try { resolve({ data: JSON.parse(out) }); } catch { resolve({ error: "Vercel's answer could not be read" }); }
+    });
+  });
+}
+async function vercelLive() {
+  if (!LIVE) return { skipped: true };
+  if (!exists("vercel.json") && !exists(".vercel")) return { none: true };
+  const link = readJson(".vercel/project.json");
+  if (!link || !link.projectId) return { error: "this checkout isn't linked to a Vercel project (no .vercel/project.json)" };
+  const q = link.orgId ? `?teamId=${encodeURIComponent(link.orgId)}` : "";
+  const id = encodeURIComponent(link.projectId);
+  const [proj, doms, envs] = await Promise.all([
+    vercelCli(`/v9/projects/${id}${q}`),
+    vercelCli(`/v9/projects/${id}/domains${q}`),
+    vercelCli(`/v10/projects/${id}/env${q}`),
+  ]);
+  if (proj.error) return { error: proj.error };
+  const p = proj.data || {};
+  const crons = p.crons && Array.isArray(p.crons.definitions) ? p.crons.definitions.map((c) => ({ path: c.path, schedule: c.schedule })) : null;
+  return {
+    at: new Date().toISOString().slice(0, 16).replace("T", " ") + " UTC",
+    name: p.name, framework: p.framework || null, buildCommand: p.buildCommand || null,
+    productionBranch: p.link && p.link.productionBranch ? p.link.productionBranch : null,
+    cronsEnabled: p.crons ? !!p.crons.enabledAt && !p.crons.disabledAt : null, crons,
+    domains: doms.data && Array.isArray(doms.data.domains) ? doms.data.domains.map((d) => d.name) : null,
+    envNames: envs.data && Array.isArray(envs.data.envs) ? [...new Set(envs.data.envs.map((e) => `${e.key} (${[].concat(e.target || []).join("/") || "?"})`))].sort() : null,
+  };
+}
+
+// ---------- in progress ----------
+// Open PRs, plus branches (on GitHub or only in this checkout) with commits that are
+// not on the default branch and no open PR. Uses local git refs, refreshed by the
+// fetch in live().
+function inProgress(lv) {
+  const head = git("symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD") || "origin/main";
+  const base = git("rev-parse", "--verify", "--quiet", head) ? head : "";
+  if (!base) return { error: "no origin default branch in this checkout" };
+  const baseName = head.replace(/^origin\//, "");
+  const notMerged = new Set(git("branch", "-a", "--no-merged", base, "--format=%(refname)").split("\n").filter(Boolean));
+  const remote = new Set();
+  const rows = [];
+  for (const line of git("for-each-ref", "--format=%(refname)\t%(committerdate:short)\t%(subject)", "refs/remotes/origin", "refs/heads").split("\n")) {
+    const [ref, date, ...s] = line.split("\t");
+    if (!ref || !notMerged.has(ref)) continue;
+    const isRemote = ref.startsWith("refs/remotes/origin/");
+    const name = ref.replace(/^refs\/remotes\/origin\/|^refs\/heads\//, "");
+    if (name === "HEAD" || name === baseName) continue;
+    if (isRemote) remote.add(name);
+    rows.push({ name, date, subject: s.join("\t"), isRemote });
+  }
+  const openBranches = new Set((lv && lv.open ? lv.open : []).map((p) => p.branch));
+  const seen = new Set();
+  const branches = [];
+  for (const r of rows.sort((a, b) => (b.isRemote - a.isRemote))) {
+    if (seen.has(r.name) || openBranches.has(r.name)) continue;
+    seen.add(r.name);
+    const closed = lv && lv.closedByBranch ? lv.closedByBranch.get(r.name) : null;
+    branches.push({ ...r, localOnly: !r.isRemote, closed });
+  }
+  branches.sort((a, b) => b.date.localeCompare(a.date));
+  const open = lv && lv.open ? [...lv.open].sort((a, b) => b.date.localeCompare(a.date)) : null;
+  return { base: baseName, open, openError: lv && lv.openError, branches };
+}
+
 // ---------- build ----------
-function build(lv) {
+function build(lv, vl) {
   const g = gitInfo();
   const wfs = workflows();
   const v = vercel();
@@ -552,6 +731,16 @@ function build(lv) {
     L.push("");
     unclearCount += missingRoutes.length;
   }
+  const inst = instructionFiles();
+  if (inst.clashes.length) {
+    L.push("**Instruction files that may contradict each other** (CLAUDE.md, AGENTS.md, Claude settings; one allows what another forbids, or seems to. Read both lines before relying on either):");
+    L.push("");
+    for (const c of inst.clashes) {
+      L.push(`- ${c.topic}: allows at ${c.allow.map((r) => `\`${r.at}\` ("${r.text}")`).join("; ")}. Forbids at ${c.deny.map((r) => `\`${r.at}\` ("${r.text}")`).join("; ")}.${c.more > 0 ? ` (${c.more} more lines on this.)` : ""}`);
+    }
+    L.push("");
+    unclearCount += inst.clashes.length;
+  }
   L.push("<!-- live:start -->");
   if (disabled.length) {
     L.push(`**Workflows GitHub shows as not active** (the file is in the repo, but GitHub won't run it; checked ${lv.at}): ` + disabled.map(([f, st]) => `\`${f}\` (${st})`).join(", "));
@@ -560,6 +749,26 @@ function build(lv) {
   L.push("<!-- live:end -->");
   unclearCount += disabled.length;
   if (!unclearCount) { L.push("Nothing found."); L.push(""); }
+
+  const ip = inProgress(lv);
+  const short = (s) => { const c = String(s || "").replace(/\s+/g, " ").replace(/\|/g, "/").trim(); return c.length > 90 ? c.slice(0, 87) + "..." : c; };
+  L.push("<!-- live:start -->");
+  L.push(`## In progress${lv && lv.at ? ` (from GitHub and git, ${lv.at})` : ""}`);
+  L.push("");
+  L.push("Half-done work. Before starting something new, look here: if a PR or branch already covers it, resume it there instead of starting over. New work starts on its own branch with a draft PR opened right away.");
+  L.push("");
+  if (ip.error) L.push(`Not available: ${ip.error}.`);
+  else {
+    if (ip.open) {
+      L.push(`**Open PRs (${ip.open.length}):**${ip.open.length ? "" : " none"}`);
+      L.push(...capped(ip.open, (p) => `- #${p.n}${p.draft ? " (draft)" : ""} ${short(p.title)}; branch \`${p.branch}\`${p.fork ? " (from a fork)" : ""}; updated ${p.date}`));
+    } else L.push(`**Open PRs:** ${lv && lv.skipped ? "not checked (--no-live)" : `not available (${ip.openError || (lv && lv.error) || "no GitHub data"})`}; check the repo's pull requests page.`);
+    L.push("");
+    L.push(`**Branches with commits not on ${ip.base} and no open PR (${ip.branches.length}):**${ip.branches.length ? "" : " none"}`);
+    L.push(...capped(ip.branches, (b) => `- \`${b.name}\`${b.localOnly ? " (only in this checkout, not pushed)" : ""}: last commit ${b.date}, "${short(b.subject)}"${b.closed ? `; PR #${b.closed.n} was ${b.closed.merged ? "merged (likely a squash-merge leftover)" : "closed without merging"}` : ""}`));
+  }
+  L.push("");
+  L.push("<!-- live:end -->");
 
   L.push("<!-- live:start -->");
   L.push(`## What actually ran${lv && lv.at ? ` (from GitHub, ${lv.at})` : ""}`);
@@ -664,7 +873,44 @@ function build(lv) {
   }
   L.push("");
 
-  return { text: L.join("\n"), stamp, repo, g, scheduled, vCrons, wfMerge, sm, ct, wfs, unclearCount, dc, ut, disabled };
+  // Notes index
+  const notes = notesIndex(dc);
+  L.push("## Notes that describe how this repo runs");
+  L.push("");
+  L.push("Every markdown note (CLAUDE.md, AGENTS.md, READMEs, docs, .claude notes) that mentions schedules, merging, deploys, price sync or pipelines, with when it last changed. This report wins over all of them: a note that disagrees with it is stale unless the code says otherwise. Flagged lines are listed under Unclear.");
+  L.push("");
+  if (!notes.length) L.push("None found.");
+  else L.push(...capped(notes, (n) => `- \`${n.f}\`: last changed ${n.date}; ${n.n} line${n.n === 1 ? "" : "s"} on these topics${n.flagged ? `; **${n.flagged} disagree${n.flagged === 1 ? "s" : ""} with the code**` : ""}${n.hist ? " (dated history)" : ""}`));
+  L.push("");
+
+  // Instruction files
+  L.push("## Instruction files");
+  L.push("");
+  L.push(`- In this repo: ${inst.files.length ? inst.files.map((f) => `\`${f}\``).join(", ") : "none"}.`);
+  for (const gl of inst.global) L.push(`- \`${gl.label}\`: ${gl.status}.`);
+  L.push(`- Possible clashes between them on pushing to main, auto-merge, merging PRs or deploying: ${inst.clashes.length ? `${inst.clashes.length}, listed under Unclear` : "none found"}. Clashes with the code are under "Notes that disagree with the code".`);
+  L.push("");
+
+  // Vercel external
+  L.push("<!-- live:start -->");
+  L.push(`## External: Vercel${vl && vl.at ? ` (read from Vercel, ${vl.at})` : ""}`);
+  L.push("");
+  if (!vl || vl.skipped) L.push("Not checked in this run (--no-live). Unverified: read the project via the Vercel connector or dashboard before relying on any Vercel setting.");
+  else if (vl.none) L.push("No vercel.json or .vercel folder; this repo may not deploy on Vercel.");
+  else if (vl.error) L.push(`Unverified: ${vl.error}. Read the project's build command, crons, domains and environment variable names via the Vercel connector or dashboard before relying on them, and say when you read them.`);
+  else {
+    L.push(`- Project: ${vl.name || "?"}; framework ${vl.framework || "default"}; build command ${vl.buildCommand ? `\`${vl.buildCommand}\`` : "default"}${vl.productionBranch ? `; production branch ${vl.productionBranch}` : ""}.`);
+    const vjson = vCrons.map((c) => `${c.path} ${c.schedule}`).sort();
+    const vapi = vl.crons ? vl.crons.map((c) => `${c.path} ${c.schedule}`).sort() : null;
+    L.push(`- Crons Vercel has: ${vapi ? (vapi.length ? vapi.join(", ") : "none") : "not reported"}${vl.cronsEnabled === false ? " (crons disabled for the project)" : ""}.`);
+    if (vapi && vapi.join() !== vjson.join()) L.push(`- **Differs from vercel.json** (${vjson.length ? vjson.join(", ") : "no crons"}): the deployed project and the repo disagree; ask Nick which is meant.`);
+    L.push(`- Domains: ${vl.domains ? vl.domains.join(", ") || "none" : "not reported"}.`);
+    L.push(`- Environment variable names (values not read): ${vl.envNames ? vl.envNames.join(", ") || "none" : "not reported"}.`);
+  }
+  L.push("");
+  L.push("<!-- live:end -->");
+
+  return { text: L.join("\n"), stamp, repo, g, scheduled, vCrons, wfMerge, sm, ct, wfs, unclearCount, dc, ut, disabled, ip, inst, notes, vl };
 }
 
 // The parts that change without a code change (the date, GitHub run data) are left
@@ -674,7 +920,8 @@ function body(text) {
 }
 
 try {
-  const r = build(await live());
+  const [lvData, vlData] = await Promise.all([live(), vercelLive()]);
+  const r = build(lvData, vlData);
   if (STDOUT) { process.stdout.write(r.text + "\n"); process.exit(0); }
   if (CHECK) {
     const cur = read("CURRENT-STATE.md");
@@ -700,7 +947,13 @@ try {
     lines.push(`[current-state] Scheduled GitHub Actions: ${r.scheduled.length ? r.scheduled.map((w) => `${w.file} (${w.crons.join("; ") || "schedule"})`).join(", ") : "none"}. Vercel crons: ${r.vCrons.length ? r.vCrons.map((c) => `${c.path} ${c.schedule}`).join(", ") : "none"}.`);
     lines.push(`[current-state] Auto-merge in workflows: ${r.wfMerge.length ? r.wfMerge.join(", ") : "none"}. Scripts that merge PRs when run: ${r.sm.length ? r.sm.join(", ") : "none"}.`);
     lines.push(`[current-state] Content files: ${r.ct.length ? r.ct.map((c) => `${c.dir} ${c.n}`).join(", ") : "none"}.`);
-    lines.push(`[current-state] Unclear items: ${r.unclearCount}; see the Unclear section of the full report (docs that disagree with the code ${r.dc.conflicts.length}, dated handoffs or logs that do ${r.dc.historical.length}, scripts nothing runs ${r.ut.length}, workflows GitHub has disabled ${r.disabled.length}). Don't guess on these: ask Nick the one question a recommendation depends on.`);
+    lines.push(`[current-state] Unclear items: ${r.unclearCount}; see the Unclear section of the full report (docs that disagree with the code ${r.dc.conflicts.length}, dated handoffs or logs that do ${r.dc.historical.length}, scripts nothing runs ${r.ut.length}, workflows GitHub has disabled ${r.disabled.length}, instruction-file clashes ${r.inst.clashes.length}). Don't guess on these: ask Nick the one question a recommendation depends on.`);
+    if (!r.ip.error) {
+      const o = r.ip.open;
+      lines.push(`[current-state] In progress: ${o ? `${o.length} open PR${o.length === 1 ? "" : "s"} (${o.filter((p) => p.draft).length} draft)` : "open PRs not available"}, ${r.ip.branches.length} branch${r.ip.branches.length === 1 ? "" : "es"} with unmerged commits and no open PR${r.ip.branches.some((b) => b.localOnly) ? ` (${r.ip.branches.filter((b) => b.localOnly).length} only in this checkout)` : ""}. Before starting new work, check the In progress section and resume matching work instead of restarting; new work starts on its own branch with a draft PR opened right away.`);
+    }
+    lines.push(`[current-state] Notes about schedules, merging, deploys or pipelines: ${r.notes.length} (${r.notes.filter((n) => n.flagged).length} disagree with the code). This report wins over every note. Instruction-file clashes: ${r.inst.clashes.length}.${r.inst.global.some((x) => /cloud/.test(x.status)) ? " Global ~/.claude files are not visible in a cloud session." : ""}`);
+    lines.push(`[current-state] Vercel: ${!r.vl || r.vl.skipped ? "not checked" : r.vl.none ? "no Vercel config" : r.vl.error ? "unverified; read the project via the Vercel connector before relying on a Vercel setting" : `read from Vercel at ${r.vl.at}`}.`);
     lines.push(`[current-state] ${exists("DECISIONS.md") ? "Check DECISIONS.md before asking Nick anything. If a new answer from Nick conflicts with a recorded one, show the old one with its date and ask which stands. If Nick doesn't know, take the safest reversible option, mark it provisional there and say so." : "No DECISIONS.md in this repo."}`);
     const glog = read(".claude/guardrail-log.local.md");
     if (glog) {

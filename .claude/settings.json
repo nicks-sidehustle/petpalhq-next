@@ -6,7 +6,7 @@
           {
             "type": "command",
             "command": "node \"${CLAUDE_PROJECT_DIR:-.}/scripts/current-state/generate.mjs\" --hook 2>/dev/null || echo \"[current-state] Could not run the generator (Node missing or it failed). Treat CURRENT-STATE.md and older notes as unverified; read .github/workflows, vercel.json and package.json directly.\"",
-            "timeout": 20
+            "timeout": 30
           }
         ]
       }
@@ -19,6 +19,17 @@
             "type": "command",
             "command": "node \"${CLAUDE_PROJECT_DIR:-.}/scripts/current-state/gate.mjs\"",
             "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PROJECT_DIR:-.}/scripts/current-state/session-end.mjs\"",
+            "timeout": 90
           }
         ]
       }

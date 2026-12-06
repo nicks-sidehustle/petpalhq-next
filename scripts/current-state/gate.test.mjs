@@ -2,7 +2,8 @@
 // Test for the current-state gate. No dependencies:
 //   node scripts/current-state/gate.test.mjs
 // It copies the generator and the gate into a throwaway git repo and checks that
-// pushes and the first edit are blocked without a fresh stamp and allowed with one.
+// pushes and the first edit are blocked without a fresh stamp and allowed with one,
+// then checks the session-end save against a throwaway bare remote.
 
 import fs from "node:fs";
 import os from "node:os";
@@ -16,7 +17,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "current-state-gate-"));
 const sh = (...a) => execFileSync(a[0], a.slice(1), { cwd: tmp, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 
 fs.mkdirSync(path.join(tmp, "scripts", "current-state"), { recursive: true });
-for (const f of ["generate.mjs", "gate.mjs"]) fs.copyFileSync(path.join(here, f), path.join(tmp, "scripts", "current-state", f));
+for (const f of ["generate.mjs", "gate.mjs", "session-end.mjs"]) fs.copyFileSync(path.join(here, f), path.join(tmp, "scripts", "current-state", f));
 fs.writeFileSync(path.join(tmp, "package.json"), JSON.stringify({ scripts: { "omega:deploy": "echo deploy", build: "echo build" } }));
 sh("git", "init", "-q");
 sh("git", "-c", "user.email=t@example.com", "-c", "user.name=t", "add", ".");
@@ -75,6 +76,38 @@ expect("git -C dir push is a push", isPushMergeDeploy("git -C /x -c push.negotia
 expect("vercel --prod is a deploy", isPushMergeDeploy("npx vercel --prod", []) ? 1 : 0, 1);
 expect("redirect to /dev/null is not a write", bashWrites("npm test > /dev/null 2>&1") ? 1 : 0, 0);
 expect("sed -i is a write", bashWrites("sed -i 's/a/b/' file.md") ? 1 : 0, 1);
+
+// Session-end save (a SessionEnd hook, so it never passes through the gate)
+const remote = fs.mkdtempSync(path.join(os.tmpdir(), "current-state-remote-"));
+execFileSync("git", ["init", "-q", "--bare", remote]);
+sh("git", "remote", "add", "origin", remote);
+sh("git", "push", "-q", "origin", "HEAD:refs/heads/main");
+sh("git", "fetch", "-q", "origin");
+sh("git", "remote", "set-head", "origin", "main");
+const sessionEnd = () => spawnSync("node", [path.join(tmp, "scripts/current-state/session-end.mjs")], {
+  input: JSON.stringify({ session_id: "S1", reason: "exit" }), encoding: "utf8",
+  env: { ...process.env, CURRENT_STATE_AUTOSAVE: "", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.com", PATH: process.env.PATH },
+});
+const remoteSha = (b) => { try { return execFileSync("git", ["--git-dir", remote, "rev-parse", "--verify", "--quiet", `refs/heads/${b}`], { encoding: "utf8" }).trim(); } catch { return ""; } };
+sh("git", "checkout", "-q", "-B", "main");
+fs.writeFileSync(path.join(tmp, "on-main.md"), "x\n");
+const mainBefore = remoteSha("main");
+let se = sessionEnd();
+expect("session end on main saves nothing", (remoteSha("main") === mainBefore && sh("git", "status", "--porcelain").includes("on-main.md")) ? 0 : 1, 0);
+fs.rmSync(path.join(tmp, "on-main.md"));
+sh("git", "checkout", "-q", "-b", "work/feature");
+fs.writeFileSync(path.join(tmp, "draft.md"), "half done\n");
+se = sessionEnd();
+expect("session end on a work branch commits and pushes it", (remoteSha("work/feature") && remoteSha("work/feature") === sh("git", "rev-parse", "HEAD").trim() && !sh("git", "status", "--porcelain").trim()) ? 0 : 1, 0);
+expect("main on the remote untouched by it", remoteSha("main") === mainBefore ? 0 : 1, 0);
+fs.writeFileSync(path.join(tmp, ".env"), "TOKEN=x\n");
+const headBefore = sh("git", "rev-parse", "HEAD").trim();
+se = sessionEnd();
+expect("session end skips when a changed file looks like a secret", sh("git", "rev-parse", "HEAD").trim() === headBefore && /secrets/.test(se.stdout) ? 0 : 1, 0);
+fs.rmSync(path.join(tmp, ".env"));
+expect("gate leaves the session-end command alone", gate("S2", "Bash", { command: "node scripts/current-state/session-end.mjs" }), 0);
+expect("gate still blocks a manual push in a session without a stamp", gate("S2", "Bash", push), 2);
+fs.rmSync(remote, { recursive: true, force: true });
 
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(failed ? `\n${failed} failed` : "\nall passed");
